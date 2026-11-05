@@ -1,0 +1,3 @@
+apiVersion: catalog.swiss/v1
+site: https://modelsphere.github.io/mock-llmd/
+repo: https://github.com/modelsphere/mock-llmd
