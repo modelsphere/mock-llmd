@@ -13,4 +13,4 @@ A schema v2 model catalog for swiss, served by GitHub Pages at https://modelsphe
 - `catalog.yaml`: the catalog's `site` and `repo`
 - `models/<name>/metadata.yaml` and one `<id>.yaml` per variant, as in model-catalog
 
-`go run ./hack/build-site` writes `site/` (needs the full git history).
+`go run ./hack/build-site/main.go` writes `site/` (needs the full git history).
