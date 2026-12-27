@@ -307,7 +307,7 @@ func TestGracefulShutdown_DrainsInFlightStreamAndFailsReadiness(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- serve(ctx, ln, srv, &draining, 150*time.Millisecond, 5*time.Second)
+		serveDone <- serve(ctx, ln, srv, &draining, 150*time.Millisecond, 0)
 	}()
 
 	// Before shutdown, /v1/models returns 200.

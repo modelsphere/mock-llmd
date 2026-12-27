@@ -14,7 +14,7 @@ chart:
   version: ">=0.7.6"
 image:
   repository: ghcr.io/modelsphere/mock-llmd
-  tag: 0.1.0
+  tag: 0.2.0
 requires:
   # CPU only: the chart leaves nvidia.com/gpu off the pod.
   gpus: 0
@@ -72,5 +72,5 @@ values:
       memory: 128Mi
     limits:
       memory: 512Mi
-  # Nothing to drain: the mock exits on SIGTERM.
-  terminationGracePeriodSeconds: 30
+  # Graceful shutdown drains in-flight requests on SIGTERM.
+  terminationGracePeriodSeconds: 3600
