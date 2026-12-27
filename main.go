@@ -1,13 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	tiktoken "github.com/pkoukk/tiktoken-go"
@@ -36,6 +42,7 @@ type ChatMessage struct {
 type MockOverrides struct {
 	InputTokens       *int    `json:"input_tokens,omitempty"`
 	OutputTokens      *int    `json:"output_tokens,omitempty"`
+	ReasoningTokens   *int    `json:"reasoning_tokens,omitempty"`
 	CacheTokens       *int    `json:"cache_tokens,omitempty"`
 	TTFTMs            *int    `json:"ttft_ms,omitempty"`
 	ChunkIntervalMs   *int    `json:"chunk_interval_ms,omitempty"`
@@ -73,24 +80,29 @@ func parseHeaderInt(r *http.Request, key string, defaultVal int) int {
 // hangup and usage knob below behaves identically on both, so resolving them
 // once here keeps the two endpoints from drifting apart.
 type mockOpts struct {
-	inputTokensStr    string
-	outputTokens      int
-	chunkIntervalMs   int
-	ttftMs            int
-	tokensPerChunkMin int
-	tokensPerChunkMax int
-	cacheTokens       int
-	hangupAfterTokens int
-	tokenLiteral      string
-	clientID          string
+	inputTokensStr       string
+	outputTokens         int
+	outputTokensExplicit bool
+	reasoningTokens      int
+	chunkIntervalMs      int
+	ttftMs               int
+	tokensPerChunkMin    int
+	tokensPerChunkMax    int
+	cacheTokens          int
+	hangupAfterTokens    int
+	tokenLiteral         string
+	clientID             string
 }
 
 func resolveMockOpts(r *http.Request, mock *MockOverrides) mockOpts {
+	_, outputHeaderExplicit := strconv.Atoi(r.Header.Get("X-Mock-Output-Tokens"))
 	// Parse custom testing headers (legacy / direct-to-mock path).
 	o := mockOpts{
-		inputTokensStr:  r.Header.Get("X-Mock-Input-Tokens"),
-		outputTokens:    parseHeaderInt(r, "X-Mock-Output-Tokens", 50),
-		chunkIntervalMs: parseHeaderInt(r, "X-Mock-Chunk-Interval-Ms", 20),
+		inputTokensStr:       r.Header.Get("X-Mock-Input-Tokens"),
+		outputTokens:         parseHeaderInt(r, "X-Mock-Output-Tokens", 50),
+		outputTokensExplicit: outputHeaderExplicit == nil,
+		reasoningTokens:      parseHeaderInt(r, "X-Mock-Reasoning-Tokens", 0),
+		chunkIntervalMs:      parseHeaderInt(r, "X-Mock-Chunk-Interval-Ms", 20),
 		ttftMs:          parseHeaderInt(r, "X-Mock-TTFT-Ms", 100),
 		// Tokens per chunk: defaults to 1 (legacy behavior). When max > min, the
 		// per-chunk count is drawn uniformly at random from [min, max] to mimic
@@ -118,6 +130,10 @@ func resolveMockOpts(r *http.Request, mock *MockOverrides) mockOpts {
 		}
 		if mock.OutputTokens != nil {
 			o.outputTokens = *mock.OutputTokens
+			o.outputTokensExplicit = true
+		}
+		if mock.ReasoningTokens != nil {
+			o.reasoningTokens = *mock.ReasoningTokens
 		}
 		if mock.TTFTMs != nil {
 			o.ttftMs = *mock.TTFTMs
@@ -274,7 +290,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var fullContent strings.Builder
-		for i := 0; i < outputTokens; i++ {
+		for i := range outputTokens {
 			select {
 			case <-r.Context().Done():
 				return
@@ -464,13 +480,7 @@ func handleCompletions(w http.ResponseWriter, r *http.Request) {
 		model = "mock-model"
 	}
 
-	cacheTokens := opts.cacheTokens
-	if cacheTokens < 0 {
-		cacheTokens = 0
-	}
-	if cacheTokens > inputTokens {
-		cacheTokens = inputTokens
-	}
+	cacheTokens := min(max(opts.cacheTokens, 0), inputTokens)
 
 	w.Header().Set("X-Mock-Received-Model", req.Model)
 	if serverName != "" {
@@ -485,7 +495,7 @@ func handleCompletions(w http.ResponseWriter, r *http.Request) {
 	firstOfStream := true
 	nextText := func(n int) string {
 		var sb strings.Builder
-		for j := 0; j < n; j++ {
+		for range n {
 			if !firstOfStream {
 				sb.WriteByte(' ')
 			}
@@ -508,7 +518,7 @@ func handleCompletions(w http.ResponseWriter, r *http.Request) {
 
 		var full strings.Builder
 		if serverName != "" {
-			full.WriteString(fmt.Sprintf("[%s] ", serverName))
+			fmt.Fprintf(&full, "[%s] ", serverName)
 		}
 		for i := 0; i < opts.outputTokens; i++ {
 			select {
@@ -638,29 +648,39 @@ func handleCompletions(w http.ResponseWriter, r *http.Request) {
 // The mock's chat handler accepts any model name in requests regardless of
 // what's advertised here — this list is only for upstream discovery.
 func handleListModels(w http.ResponseWriter, r *http.Request) {
-	ids := []string{"test-model"}
-	if env := strings.TrimSpace(os.Getenv("MOCK_MODEL_IDS")); env != "" {
-		ids = ids[:0]
-		for p := range strings.SplitSeq(env, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				ids = append(ids, p)
+	handleListModelsWithDrain(nil)(w, r)
+}
+
+func handleListModelsWithDrain(draining *atomic.Bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if draining != nil && draining.Load() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+		ids := []string{"test-model"}
+		if env := strings.TrimSpace(os.Getenv("MOCK_MODEL_IDS")); env != "" {
+			ids = ids[:0]
+			for p := range strings.SplitSeq(env, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					ids = append(ids, p)
+				}
 			}
 		}
-	}
-	data := make([]map[string]any, len(ids))
-	for i, id := range ids {
-		data[i] = map[string]any{
-			"id":       id,
-			"object":   "model",
-			"created":  0,
-			"owned_by": "mock",
+		data := make([]map[string]any, len(ids))
+		for i, id := range ids {
+			data[i] = map[string]any{
+				"id":       id,
+				"object":   "model",
+				"created":  0,
+				"owned_by": "mock",
+			}
 		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object": "list",
+			"data":   data,
+		})
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"object": "list",
-		"data":   data,
-	})
 }
 
 func handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -963,6 +983,594 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 }
 
+// ResponsesReasoning mirrors the OpenAI Responses API reasoning parameter.
+type ResponsesReasoning struct {
+	Effort string `json:"effort,omitempty"`
+}
+
+// ResponsesRequest is the /v1/responses body. `input` is kept raw because the
+// API accepts either a string or an array of input items.
+type ResponsesRequest struct {
+	Model           string              `json:"model"`
+	Stream          bool                `json:"stream"`
+	Input           json.RawMessage     `json:"input"`
+	Instructions    string              `json:"instructions,omitempty"`
+	MaxOutputTokens *int                `json:"max_output_tokens,omitempty"`
+	Reasoning       *ResponsesReasoning `json:"reasoning,omitempty"`
+	Mock            *MockOverrides      `json:"mock,omitempty"`
+}
+
+type responsesInputTokenDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
+type responsesOutputTokenDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
+}
+
+type responsesUsage struct {
+	InputTokens         int                         `json:"input_tokens"`
+	InputTokensDetails  responsesInputTokenDetails  `json:"input_tokens_details"`
+	OutputTokens        int                         `json:"output_tokens"`
+	OutputTokensDetails responsesOutputTokenDetails `json:"output_tokens_details"`
+	TotalTokens         int                         `json:"total_tokens"`
+}
+
+type responsesContentPart struct {
+	Type        string `json:"type"`
+	Text        string `json:"text"`
+	Annotations *[]any `json:"annotations,omitempty"`
+}
+
+type responsesOutputItem struct {
+	ID      string                 `json:"id"`
+	Type    string                 `json:"type"`
+	Status  string                 `json:"status"`
+	Role    string                 `json:"role,omitempty"`
+	Summary *[]any                 `json:"summary,omitempty"`
+	Content []responsesContentPart `json:"content"`
+}
+
+// Usage intentionally precedes Output so serialized JSON matches real
+// vLLM/SGLang servers that emit usage before the full output array.
+type responsesObject struct {
+	ID        string                `json:"id"`
+	Object    string                `json:"object"`
+	CreatedAt int64                 `json:"created_at"`
+	Status    string                `json:"status"`
+	Model     string                `json:"model"`
+	Usage     *responsesUsage       `json:"usage,omitempty"`
+	Output    []responsesOutputItem `json:"output"`
+}
+
+func decodeResponsesInput(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var items []struct {
+		Content json.RawMessage `json:"content"`
+		Text    string          `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return ""
+	}
+	var parts []string
+	for _, item := range items {
+		if len(item.Content) > 0 {
+			var cs string
+			if err := json.Unmarshal(item.Content, &cs); err == nil {
+				if cs != "" {
+					parts = append(parts, cs)
+				}
+				continue
+			}
+			var contentParts []struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(item.Content, &contentParts); err == nil {
+				for _, cp := range contentParts {
+					if cp.Text != "" {
+						parts = append(parts, cp.Text)
+					}
+				}
+				continue
+			}
+		}
+		if item.Text != "" {
+			parts = append(parts, item.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func handleResponses(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req ResponsesRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	zap.S().Infof("Received responses request from %s: model=%s, stream=%v", r.RemoteAddr, req.Model, req.Stream)
+
+	opts := resolveMockOpts(r, req.Mock)
+	outputTokens := opts.outputTokens
+	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
+		if !opts.outputTokensExplicit || outputTokens > *req.MaxOutputTokens {
+			outputTokens = *req.MaxOutputTokens
+		}
+	}
+	reasoningTokens := opts.reasoningTokens
+	if req.Reasoning != nil && reasoningTokens == 0 && outputTokens > 1 {
+		reasoningTokens = outputTokens / 2
+	}
+	if reasoningTokens < 0 {
+		reasoningTokens = 0
+	}
+	if reasoningTokens > outputTokens {
+		reasoningTokens = outputTokens
+	}
+	textTokens := outputTokens - reasoningTokens
+
+	promptText := decodeResponsesInput(req.Input)
+	if req.Instructions != "" {
+		if promptText != "" {
+			promptText = req.Instructions + "\n" + promptText
+		} else {
+			promptText = req.Instructions
+		}
+	}
+	inputTokens := resolveInputTokens(opts.inputTokensStr, promptText, req.Model)
+
+	cacheTokens := min(max(opts.cacheTokens, 0), inputTokens)
+
+	now := time.Now()
+	respID := fmt.Sprintf("resp_mock_%d", now.UnixNano())
+	createdAt := now.Unix()
+	model := req.Model
+	if model == "" {
+		model = "mock-model"
+	}
+
+	w.Header().Set("X-Mock-Received-Model", req.Model)
+	if serverName != "" {
+		w.Header().Set("X-Mock-Server", serverName)
+	}
+	if echoTag := r.Header.Get("X-Test-Tag"); echoTag != "" {
+		w.Header().Set("X-Mock-Received-Tag", echoTag)
+	}
+
+	usage := &responsesUsage{
+		InputTokens:         inputTokens,
+		InputTokensDetails:  responsesInputTokenDetails{CachedTokens: cacheTokens},
+		OutputTokens:        outputTokens,
+		OutputTokensDetails: responsesOutputTokenDetails{ReasoningTokens: reasoningTokens},
+		TotalTokens:         inputTokens + outputTokens,
+	}
+
+	emptySlice := func() *[]any {
+		s := []any{}
+		return &s
+	}
+
+	makeChunkText := func(first *bool, n int, withPrefix bool) string {
+		var sb strings.Builder
+		for range n {
+			if !*first {
+				sb.WriteByte(' ')
+			}
+			sb.WriteString(opts.tokenLiteral)
+			*first = false
+		}
+		text := sb.String()
+		if withPrefix {
+			if serverName != "" {
+				text = fmt.Sprintf("[%s] %s", serverName, text)
+			}
+			if opts.clientID != "" {
+				text = fmt.Sprintf("[%s] %s", opts.clientID, text)
+			}
+		}
+		return text
+	}
+
+	if !req.Stream {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(time.Duration(opts.ttftMs) * time.Millisecond):
+		}
+
+		output := make([]responsesOutputItem, 0, 2)
+		if reasoningTokens > 0 {
+			var reasoningText strings.Builder
+			first := true
+			for i := 0; i < reasoningTokens; i++ {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(time.Duration(opts.chunkIntervalMs) * time.Millisecond):
+				}
+				reasoningText.WriteString(makeChunkText(&first, 1, false))
+			}
+			output = append(output, responsesOutputItem{
+				ID:      fmt.Sprintf("rs_mock_%d", now.UnixNano()),
+				Type:    "reasoning",
+				Status:  "completed",
+				Summary: emptySlice(),
+				Content: []responsesContentPart{{
+					Type: "reasoning_text",
+					Text: reasoningText.String(),
+				}},
+			})
+		}
+
+		if textTokens > 0 || reasoningTokens == 0 {
+			var full strings.Builder
+			first := true
+			for i := range textTokens {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(time.Duration(opts.chunkIntervalMs) * time.Millisecond):
+				}
+				full.WriteString(makeChunkText(&first, 1, i == 0))
+			}
+			output = append(output, responsesOutputItem{
+				ID:     fmt.Sprintf("msg_mock_%d", now.UnixNano()),
+				Type:   "message",
+				Status: "completed",
+				Role:   "assistant",
+				Content: []responsesContentPart{{
+					Type:        "output_text",
+					Text:        full.String(),
+					Annotations: emptySlice(),
+				}},
+			})
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(responsesObject{
+			ID:        respID,
+			Object:    "response",
+			CreatedAt: createdAt,
+			Status:    "completed",
+			Model:     model,
+			Usage:     usage,
+			Output:    output,
+		})
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	seq := 0
+	sendEvent := func(eventType string, payload any) {
+		data, _ := json.Marshal(payload)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, data)
+		flusher.Flush()
+		seq++
+	}
+
+	baseResp := responsesObject{
+		ID:        respID,
+		Object:    "response",
+		CreatedAt: createdAt,
+		Status:    "in_progress",
+		Model:     model,
+		Output:    []responsesOutputItem{},
+	}
+	sendEvent("response.created", struct {
+		Type           string          `json:"type"`
+		SequenceNumber int             `json:"sequence_number"`
+		Response       responsesObject `json:"response"`
+	}{
+		Type:           "response.created",
+		SequenceNumber: seq,
+		Response:       baseResp,
+	})
+	sendEvent("response.in_progress", struct {
+		Type           string          `json:"type"`
+		SequenceNumber int             `json:"sequence_number"`
+		Response       responsesObject `json:"response"`
+	}{
+		Type:           "response.in_progress",
+		SequenceNumber: seq,
+		Response:       baseResp,
+	})
+
+	select {
+	case <-r.Context().Done():
+		return
+	case <-time.After(time.Duration(opts.ttftMs) * time.Millisecond):
+	}
+
+	hangup := func(emitted int) bool {
+		if opts.hangupAfterTokens > 0 && emitted >= opts.hangupAfterTokens {
+			zap.S().Infof("⚡ [Mock Server] Deliberately hanging up responses stream after %d tokens!", emitted)
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, _ := hj.Hijack()
+				_ = conn.Close()
+			} else {
+				panic(http.ErrAbortHandler)
+			}
+			return true
+		}
+		return false
+	}
+
+	nextChunkSize := func(emitted, target int) int {
+		n := opts.tokensPerChunkMin
+		if opts.tokensPerChunkMax > opts.tokensPerChunkMin {
+			n = opts.tokensPerChunkMin + rand.IntN(opts.tokensPerChunkMax-opts.tokensPerChunkMin+1)
+		}
+		if emitted+n > target {
+			n = target - emitted
+		}
+		return n
+	}
+
+	completedOutput := make([]responsesOutputItem, 0, 2)
+	totalEmitted := 0
+	outputIndex := 0
+
+	if reasoningTokens > 0 {
+		itemID := fmt.Sprintf("rs_mock_%d", now.UnixNano())
+		sendEvent("response.output_item.added", struct {
+			Type           string              `json:"type"`
+			SequenceNumber int                 `json:"sequence_number"`
+			OutputIndex    int                 `json:"output_index"`
+			Item           responsesOutputItem `json:"item"`
+		}{
+			Type:           "response.output_item.added",
+			SequenceNumber: seq,
+			OutputIndex:    outputIndex,
+			Item: responsesOutputItem{
+				ID:      itemID,
+				Type:    "reasoning",
+				Status:  "in_progress",
+				Summary: emptySlice(),
+				Content: []responsesContentPart{},
+			},
+		})
+
+		var reasoningText strings.Builder
+		first := true
+		emitted := 0
+		for emitted < reasoningTokens {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Duration(opts.chunkIntervalMs) * time.Millisecond):
+			}
+			n := nextChunkSize(emitted, reasoningTokens)
+			delta := makeChunkText(&first, n, false)
+			reasoningText.WriteString(delta)
+			sendEvent("response.reasoning_text.delta", struct {
+				Type           string `json:"type"`
+				SequenceNumber int    `json:"sequence_number"`
+				ItemID         string `json:"item_id"`
+				OutputIndex    int    `json:"output_index"`
+				ContentIndex   int    `json:"content_index"`
+				Delta          string `json:"delta"`
+			}{
+				Type:           "response.reasoning_text.delta",
+				SequenceNumber: seq,
+				ItemID:         itemID,
+				OutputIndex:    outputIndex,
+				ContentIndex:   0,
+				Delta:          delta,
+			})
+			emitted += n
+			totalEmitted += n
+			if hangup(totalEmitted) {
+				return
+			}
+		}
+
+		doneItem := responsesOutputItem{
+			ID:      itemID,
+			Type:    "reasoning",
+			Status:  "completed",
+			Summary: emptySlice(),
+			Content: []responsesContentPart{{
+				Type: "reasoning_text",
+				Text: reasoningText.String(),
+			}},
+		}
+		sendEvent("response.output_item.done", struct {
+			Type           string              `json:"type"`
+			SequenceNumber int                 `json:"sequence_number"`
+			OutputIndex    int                 `json:"output_index"`
+			Item           responsesOutputItem `json:"item"`
+		}{
+			Type:           "response.output_item.done",
+			SequenceNumber: seq,
+			OutputIndex:    outputIndex,
+			Item:           doneItem,
+		})
+		completedOutput = append(completedOutput, doneItem)
+		outputIndex++
+	}
+
+	if textTokens > 0 || reasoningTokens == 0 {
+		itemID := fmt.Sprintf("msg_mock_%d", now.UnixNano())
+		sendEvent("response.output_item.added", struct {
+			Type           string              `json:"type"`
+			SequenceNumber int                 `json:"sequence_number"`
+			OutputIndex    int                 `json:"output_index"`
+			Item           responsesOutputItem `json:"item"`
+		}{
+			Type:           "response.output_item.added",
+			SequenceNumber: seq,
+			OutputIndex:    outputIndex,
+			Item: responsesOutputItem{
+				ID:      itemID,
+				Type:    "message",
+				Status:  "in_progress",
+				Role:    "assistant",
+				Content: []responsesContentPart{},
+			},
+		})
+
+		var fullText strings.Builder
+		first := true
+		emitted := 0
+		for emitted < textTokens {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Duration(opts.chunkIntervalMs) * time.Millisecond):
+			}
+			n := nextChunkSize(emitted, textTokens)
+			delta := makeChunkText(&first, n, emitted == 0)
+			fullText.WriteString(delta)
+			sendEvent("response.output_text.delta", struct {
+				Type           string `json:"type"`
+				SequenceNumber int    `json:"sequence_number"`
+				ItemID         string `json:"item_id"`
+				OutputIndex    int    `json:"output_index"`
+				ContentIndex   int    `json:"content_index"`
+				Delta          string `json:"delta"`
+			}{
+				Type:           "response.output_text.delta",
+				SequenceNumber: seq,
+				ItemID:         itemID,
+				OutputIndex:    outputIndex,
+				ContentIndex:   0,
+				Delta:          delta,
+			})
+			emitted += n
+			totalEmitted += n
+			if hangup(totalEmitted) {
+				return
+			}
+		}
+
+		doneItem := responsesOutputItem{
+			ID:     itemID,
+			Type:   "message",
+			Status: "completed",
+			Role:   "assistant",
+			Content: []responsesContentPart{{
+				Type:        "output_text",
+				Text:        fullText.String(),
+				Annotations: emptySlice(),
+			}},
+		}
+		sendEvent("response.output_item.done", struct {
+			Type           string              `json:"type"`
+			SequenceNumber int                 `json:"sequence_number"`
+			OutputIndex    int                 `json:"output_index"`
+			Item           responsesOutputItem `json:"item"`
+		}{
+			Type:           "response.output_item.done",
+			SequenceNumber: seq,
+			OutputIndex:    outputIndex,
+			Item:           doneItem,
+		})
+		completedOutput = append(completedOutput, doneItem)
+	}
+
+	sendEvent("response.completed", struct {
+		Type           string          `json:"type"`
+		SequenceNumber int             `json:"sequence_number"`
+		Response       responsesObject `json:"response"`
+	}{
+		Type:           "response.completed",
+		SequenceNumber: seq,
+		Response: responsesObject{
+			ID:        respID,
+			Object:    "response",
+			CreatedAt: createdAt,
+			Status:    "completed",
+			Model:     model,
+			Usage:     usage,
+			Output:    completedOutput,
+		},
+	})
+}
+
+func newMux(draining *atomic.Bool) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/chat/completions", handleChatCompletions)
+	mux.HandleFunc("/v1/completions", handleCompletions)
+	mux.HandleFunc("/v1/messages", handleMessages)
+	mux.HandleFunc("/v1/responses", handleResponses)
+	mux.HandleFunc("GET /v1/models", handleListModelsWithDrain(draining))
+	return mux
+}
+
+func parseEnvInt(key string, defaultVal int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultVal
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return defaultVal
+	}
+	return n
+}
+
+func serve(ctx context.Context, ln net.Listener, srv *http.Server, draining *atomic.Bool, delay, timeout time.Duration) error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	if draining != nil {
+		draining.Store(true)
+	}
+	if delay > 0 {
+		zap.S().Infof("Draining for %s before shutting down...", delay)
+		timer := time.NewTimer(delay)
+		<-timer.C
+	}
+	shutdownCtx := context.Background()
+	if timeout > 0 {
+		zap.S().Infof("Shutting down server (timeout %s)...", timeout)
+		var cancel context.CancelFunc
+		shutdownCtx, cancel = context.WithTimeout(shutdownCtx, timeout)
+		defer cancel()
+	} else {
+		zap.S().Infof("Shutting down server, waiting for all in-flight requests...")
+	}
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	serveErr := <-errCh
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return serveErr
+	}
+	return nil
+}
+
 func main() {
 	logger, _ := zap.NewProduction()
 	defer logger.Sync()
@@ -971,11 +1579,8 @@ func main() {
 	// Pre-warm the tokenizer dictionary to prevent startup latency on first request
 	_, _ = tiktoken.GetEncoding("cl100k_base")
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/chat/completions", handleChatCompletions)
-	mux.HandleFunc("/v1/completions", handleCompletions)
-	mux.HandleFunc("/v1/messages", handleMessages)
-	mux.HandleFunc("GET /v1/models", handleListModels)
+	var draining atomic.Bool
+	srv := &http.Server{Handler: newMux(&draining)}
 
 	port := 8081
 	if portStr := os.Getenv("PORT"); portStr != "" {
@@ -987,8 +1592,19 @@ func main() {
 	if envAddr := os.Getenv("LISTEN_ADDR"); envAddr != "" {
 		addr = envAddr
 	}
-	zap.S().Infof("Mock LLM Server listening on %s...", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	delay := time.Duration(parseEnvInt("MOCK_SHUTDOWN_DELAY_MS", 0)) * time.Millisecond
+	timeout := time.Duration(parseEnvInt("MOCK_SHUTDOWN_TIMEOUT_MS", 0)) * time.Millisecond
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		zap.S().Fatalf("Failed to listen on %s: %v", addr, err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	zap.S().Infof("Mock LLM Server listening on %s...", ln.Addr().String())
+	if err := serve(ctx, ln, srv, &draining, delay, timeout); err != nil {
 		zap.S().Fatalf("Server failed: %v", err)
 	}
 }
